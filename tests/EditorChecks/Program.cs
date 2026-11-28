@@ -109,6 +109,18 @@ internal static class Program
             "-c:v", "libx264", "-crf", "0", stripe);
         var edge = new Clip(await MediaTools.ProbeAsync(stripe, Token)) { Crop = new(7, 0, 23, 16) };
         edge.SetBoundary(true, 1); edge.SetBoundary(false, 1.5);
+        var detail = await MediaTools.StillAsync(edge.Media, edge.Start, null, Token);
+        using (var stream = new MemoryStream(detail))
+        {
+            var png = BitmapFrame.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+            var pixels = new FormatConvertedBitmap(png, PixelFormats.Rgb24, null, 0);
+            Check(pixels.PixelWidth == 48 && pixels.PixelHeight == 32, "magnifier keeps source dimensions");
+            var row = new byte[48 * 3];
+            pixels.CopyPixels(new Int32Rect(0, 8, 48, 1), row, row.Length, 0);
+            Color(row, 48, 1, 0, 6, 0, 0, 0, 0);
+            Color(row, 48, 1, 0, 7, 0, 255, 255, 255);
+            Color(row, 48, 1, 0, 8, 0, 0, 0, 0);
+        }
         string stripeOut = Output.DefaultPath([edge]);
         await MediaTools.ExportAsync([edge], false, stripeOut, null, Token);
         var columns = await Pixels(stripeOut);

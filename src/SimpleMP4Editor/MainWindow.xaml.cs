@@ -17,11 +17,11 @@ public partial class MainWindow : Window
     private readonly CancellationTokenSource lifetime = new();
     private readonly Dictionary<string, string> proxies = new(StringComparer.OrdinalIgnoreCase);
     private readonly string tempDir = Path.Combine(Path.GetTempPath(), "SimpleMP4Editor", Guid.NewGuid().ToString("N"));
-    private CancellationTokenSource? frameJob, proxyJob, exportJob;
+    private CancellationTokenSource? frameJob, magnifierJob, proxyJob, exportJob;
     private Task? exporting;
     private Task? preparingProxy;
     private Clip? current;
-    private double position;
+    private double position, stillPosition;
     private bool importing, playing, playRequested, playerReady, usingProxy, closing, canClose;
     private bool Ready => IsInitialized && !closing;
 
@@ -29,7 +29,9 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         ClipList.ItemsSource = clips;
+        Overlay.VideoVisual = SourceVisual;
         Overlay.Changed += UpdateDetails;
+        Overlay.MagnifierShown += RequestMagnifierDetail;
         Track.Seek += Seek;
         Track.Boundary += SetBoundary;
         timer.Tick += (_, _) =>
@@ -102,6 +104,7 @@ public partial class MainWindow : Window
         playerReady = usingProxy = false;
         current = ClipList.SelectedItem as Clip;
         position = current?.Start ?? 0;
+        ResetMagnifierImage();
         Still.Source = null;
         Still.Visibility = Visibility.Visible;
         Track.CurrentClip = current;
@@ -176,7 +179,7 @@ public partial class MainWindow : Window
         Canvas.SetTop(SourceVisual, (vh - crop.Height * scale) / 2 - crop.Top * scale);
         SourceVisual.Clip = result ? new RectangleGeometry(new Rect(crop.Left * scale, crop.Top * scale, crop.Width * scale, crop.Height * scale)) : null;
         Overlay.Visibility = result ? Visibility.Collapsed : Visibility.Visible;
-        Overlay.SetFrame(current, frame);
+        Overlay.SetFrame(result ? null : current, frame);
     }
 
     private void MirrorChanged(object sender, RoutedEventArgs e)
@@ -255,22 +258,58 @@ public partial class MainWindow : Window
         {
             // Coalesce pointer updates before starting an external decoder.
             await Task.Delay(45, job.Token);
-            var data = await MediaTools.StillAsync(media, at, 1280, job.Token);
+            var image = await LoadStillAsync(media, at, 1280, job.Token);
             job.Token.ThrowIfCancellationRequested();
-            if (data.Length == 0) return;
-            using var stream = new MemoryStream(data);
-            var image = new BitmapImage();
-            image.BeginInit();
-            image.CacheOption = BitmapCacheOption.OnLoad;
-            image.StreamSource = stream;
-            image.EndInit();
-            image.Freeze();
+            if (image == null) return;
+            ResetMagnifierImage();
             Still.Source = image;
+            stillPosition = at;
             Still.Visibility = Visibility.Visible;
+            RequestMagnifierDetail();
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) { if (!closing) Status.Text = $"プレビューを読み込めません  {ex.Message}"; }
         finally { if (frameJob == job) frameJob = null; job.Dispose(); }
+    }
+
+    private static async Task<BitmapImage?> LoadStillAsync(MediaInfo media, double at, int? maxSide, CancellationToken token)
+    {
+        var data = await MediaTools.StillAsync(media, at, maxSide, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        if (data.Length == 0) return null;
+        using var stream = new MemoryStream(data);
+        var image = new BitmapImage();
+        image.BeginInit();
+        image.CacheOption = BitmapCacheOption.OnLoad;
+        image.StreamSource = stream;
+        image.EndInit();
+        image.Freeze();
+        return image;
+    }
+
+    private async void RequestMagnifierDetail()
+    {
+        if (closing || current == null || !Overlay.IsMagnifierVisible || Still.Visibility != Visibility.Visible ||
+            Still.Source == null || magnifierJob != null || Overlay.MagnifierImage != null) return;
+
+        using var job = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        magnifierJob = job;
+        try
+        {
+            var image = await LoadStillAsync(current.Media, stillPosition, null, job.Token);
+            job.Token.ThrowIfCancellationRequested();
+            Overlay.MagnifierImage = image;
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception) { /* Keep showing the current preview if the detail frame cannot be decoded. */ }
+        finally { if (magnifierJob == job) magnifierJob = null; }
+    }
+
+    private void ResetMagnifierImage()
+    {
+        magnifierJob?.Cancel();
+        magnifierJob = null;
+        Overlay.MagnifierImage = null;
     }
 
     private void TogglePlay(object sender, RoutedEventArgs e) => TogglePlayback();
@@ -307,6 +346,7 @@ public partial class MainWindow : Window
         Player.Position = TimeSpan.FromSeconds(position);
         Player.Play();
         Still.Visibility = Visibility.Collapsed;
+        ResetMagnifierImage();
         playing = true;
         timer.Start();
         Status.Text = "選択区間を再生中";

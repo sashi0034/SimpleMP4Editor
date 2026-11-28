@@ -100,12 +100,16 @@ internal static class MediaTools
     // FFmpeg autorotates before this filter. All editing coordinates use square display pixels.
     private static string DisplayScale(MediaInfo m) => $"scale={m.Width}:{m.Height},setsar=1";
 
-    internal static async Task<byte[]> StillAsync(MediaInfo media, double position, int maxSide, CancellationToken token)
+    internal static async Task<byte[]> StillAsync(MediaInfo media, double position, int? maxSide, CancellationToken token)
     {
         double seek = Math.Clamp(position, 0, Math.Max(0, media.Duration - 1 / media.Fps));
-        string filter = $"{DisplayScale(media)},scale='min(iw,{maxSide})':'min(ih,{maxSide})':force_original_aspect_ratio=decrease";
+        string filter = DisplayScale(media);
+        if (maxSide is int limit)
+            filter += $",scale='min(iw,{limit})':'min(ih,{limit})':force_original_aspect_ratio=decrease";
+        string[] encoding = maxSide.HasValue ? ["-c:v", "mjpeg", "-q:v", "3"]
+            : ["-c:v", "png", "-compression_level", "1", "-pix_fmt", "rgb24"];
         return await RunAsync("ffmpeg", ["-v", "error", "-nostdin", "-ss", Output.Number(Math.Max(0, seek + media.VideoOffset)),
-            "-i", media.Path, "-map", $"0:{media.VideoIndex}", "-frames:v", "1", "-vf", filter, "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "3", "pipe:1"], token);
+            "-i", media.Path, "-map", $"0:{media.VideoIndex}", "-frames:v", "1", "-vf", filter, "-f", "image2pipe", .. encoding, "pipe:1"], token);
     }
 
     internal static async Task MakeProxyAsync(MediaInfo media, string file, CancellationToken token)

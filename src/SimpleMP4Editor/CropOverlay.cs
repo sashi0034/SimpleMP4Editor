@@ -1,6 +1,8 @@
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 
 namespace SimpleMP4Editor;
 
@@ -8,35 +10,62 @@ public sealed class CropOverlay : FrameworkElement
 {
     private static readonly Brush Accent = Brushes.Turquoise;
     private static readonly Brush Shade = new SolidColorBrush(Color.FromArgb(160, 8, 12, 18));
+    private static readonly Brush MagnifierShade = new SolidColorBrush(Color.FromArgb(70, 8, 12, 18));
+    private static readonly Pen MagnifierGuide = new(Accent, 1);
+    private static readonly Pen MagnifierBorder = new(new SolidColorBrush(Color.FromRgb(105, 129, 137)), 1);
+    private readonly DispatcherTimer magnifierTimer = new() { Interval = TimeSpan.FromSeconds(1.2) };
     private Clip? clip;
     private Rect frame;
     private Grip selected, hover, drag;
     private PixelRect original;
     private Point origin;
+    private Point gripPosition;
+    private BitmapSource? magnifierImage;
     internal bool Mirror { get; set; }
+    internal Visual? VideoVisual { get; set; }
+    internal BitmapSource? MagnifierImage
+    {
+        get => magnifierImage;
+        set { magnifierImage = value; InvalidateVisual(); }
+    }
+    internal bool IsMagnifierVisible =>
+        IsVisible && (IsMouseCaptured && IsEdge(drag) || magnifierTimer.IsEnabled);
     internal event Action? Changed;
+    internal event Action? MagnifierShown;
 
     public CropOverlay()
     {
         Focusable = true;
         ClipToBounds = true;
         FocusVisualStyle = null;
+        RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.NearestNeighbor);
+        magnifierTimer.Tick += (_, _) => HideKeyboardMagnifier();
         System.Windows.Automation.AutomationProperties.SetName(this, "切り抜き枠");
     }
 
     internal void SetFrame(Clip? current, Rect video)
     {
-        if (!ReferenceEquals(current, clip))
-        {
-            if (IsMouseCaptured) ReleaseMouseCapture();
-            selected = hover = Grip.None;
-        }
+        if (!ReferenceEquals(current, clip)) ResetSelection();
         clip = current;
         frame = video;
         InvalidateVisual();
     }
 
-    internal void ResetSelection() { selected = hover = Grip.None; InvalidateVisual(); }
+    internal void ResetSelection()
+    {
+        if (IsMouseCaptured) ReleaseMouseCapture();
+        selected = Grip.None;
+        SetHover(Grip.None);
+        HideKeyboardMagnifier();
+    }
+
+    private static bool IsEdge(Grip grip) => grip is not (Grip.None or Grip.Move or Grip.Draw);
+
+    private void HideKeyboardMagnifier()
+    {
+        magnifierTimer.Stop();
+        InvalidateVisual();
+    }
 
     private Rect ViewRect(PixelRect p)
     {
@@ -69,6 +98,48 @@ public sealed class CropOverlay : FrameworkElement
         Line(Grip.Right, r.TopRight, r.BottomRight);
         foreach (var p in new[] { r.TopLeft, r.TopRight, r.BottomLeft, r.BottomRight })
             dc.DrawRoundedRectangle(Brushes.White, new Pen(Brushes.Black, 1), new Rect(p.X - 3, p.Y - 3, 6, 6), 1, 1);
+        if (IsMagnifierVisible && VideoVisual != null) DrawMagnifier(dc, r);
+    }
+
+    private void DrawMagnifier(DrawingContext dc, Rect crop)
+    {
+        const double width = 156, height = 104, gap = 16, margin = 4;
+        if (RenderSize.Width < width + 2 * margin || RenderSize.Height < height + 2 * margin) return;
+
+        Grip grip = IsMouseCaptured ? drag : selected;
+        Point edge = new(
+            (grip & Grip.Left) != 0 ? crop.Left : (grip & Grip.Right) != 0 ? crop.Right : Math.Clamp(gripPosition.X, crop.Left, crop.Right),
+            (grip & Grip.Top) != 0 ? crop.Top : (grip & Grip.Bottom) != 0 ? crop.Bottom : Math.Clamp(gripPosition.Y, crop.Top, crop.Bottom));
+        Point pointer = IsMouseCaptured ? gripPosition : edge;
+        double x = pointer.X + gap + width <= RenderSize.Width - margin ? pointer.X + gap : pointer.X - gap - width;
+        double y = pointer.Y - gap - height >= margin ? pointer.Y - gap - height : pointer.Y + gap;
+        var lens = new Rect(Math.Clamp(x, margin, RenderSize.Width - width - margin),
+            Math.Clamp(y, margin, RenderSize.Height - height - margin), width, height);
+        var center = new Point(lens.X + width / 2, lens.Y + height / 2);
+
+        // Keep individual source pixels visible even when the preview is heavily downscaled.
+        double zoom = Math.Max(2.5, 2 * Math.Max(clip!.Media.Width / frame.Width, clip.Media.Height / frame.Height));
+        Rect Enlarge(Rect rect) => new(center.X + (rect.X - edge.X) * zoom, center.Y + (rect.Y - edge.Y) * zoom,
+            rect.Width * zoom, rect.Height * zoom);
+        Rect enlargedFrame = Enlarge(frame);
+        Rect visibleVideo = Rect.Intersect(lens, enlargedFrame);
+        Rect enlargedCrop = Enlarge(crop);
+        var viewbox = new Rect((visibleVideo.X - enlargedFrame.X) / enlargedFrame.Width,
+            (visibleVideo.Y - enlargedFrame.Y) / enlargedFrame.Height, visibleVideo.Width / enlargedFrame.Width,
+            visibleVideo.Height / enlargedFrame.Height);
+        TileBrush preview = MagnifierImage is { } image ? new ImageBrush(image) : new VisualBrush(VideoVisual);
+        preview.Viewbox = viewbox;
+        preview.Stretch = Stretch.Fill;
+
+        var outline = new RectangleGeometry(lens, 6, 6);
+        dc.PushClip(outline);
+        dc.DrawRectangle(Brushes.Black, null, lens);
+        dc.DrawRectangle(preview, null, visibleVideo);
+        dc.DrawGeometry(MagnifierShade, null, new CombinedGeometry(GeometryCombineMode.Exclude,
+            new RectangleGeometry(visibleVideo), new RectangleGeometry(enlargedCrop)));
+        dc.DrawRectangle(null, MagnifierGuide, enlargedCrop);
+        dc.Pop();
+        dc.DrawGeometry(null, MagnifierBorder, outline);
     }
 
     private Grip Hit(Point p)
@@ -107,6 +178,7 @@ public sealed class CropOverlay : FrameworkElement
     {
         Point view = e.GetPosition(this);
         if (!IsMouseCaptured || clip == null) { SetHover(Hit(view)); return; }
+        gripPosition = view;
         Point p = Pixel(view);
         if (drag == Grip.Draw)
         {
@@ -125,12 +197,15 @@ public sealed class CropOverlay : FrameworkElement
         var p = e.GetPosition(this);
         drag = Hit(p);
         if (drag == Grip.None) return;
+        HideKeyboardMagnifier();
         Focus();
         original = clip.Crop;
         origin = Pixel(p);
         selected = drag;
+        gripPosition = p;
         CaptureMouse();
         SetHover(drag);
+        if (IsMagnifierVisible) MagnifierShown?.Invoke();
         e.Handled = true;
     }
 
@@ -140,6 +215,19 @@ public sealed class CropOverlay : FrameworkElement
         ReleaseMouseCapture();
         SetHover(Hit(e.GetPosition(this)));
         e.Handled = true;
+    }
+
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        base.OnLostMouseCapture(e);
+        drag = Grip.None;
+        SetHover(Grip.None);
+    }
+
+    protected override void OnLostKeyboardFocus(KeyboardFocusChangedEventArgs e)
+    {
+        base.OnLostKeyboardFocus(e);
+        HideKeyboardMagnifier();
     }
 
     protected override void OnMouseLeave(MouseEventArgs e)
@@ -155,6 +243,12 @@ public sealed class CropOverlay : FrameworkElement
         int dy = e.Key == Key.Up ? -step : e.Key == Key.Down ? step : 0;
         if (dx == 0 && dy == 0) return;
         clip.Crop = clip.Crop.Adjust(selected, dx, dy, clip.Media.Width, clip.Media.Height, Mirror);
+        if (IsEdge(selected) && !IsMouseCaptured)
+        {
+            magnifierTimer.Stop();
+            magnifierTimer.Start();
+            MagnifierShown?.Invoke();
+        }
         InvalidateVisual();
         Changed?.Invoke();
         e.Handled = true;

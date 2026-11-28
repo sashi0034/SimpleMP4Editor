@@ -33,7 +33,7 @@
       <Grid x:Name="Stage" SizeChanged="StageResized" ClipToBounds="True">
        <Canvas IsHitTestVisible="False">
         <Canvas x:Name="Viewport" ClipToBounds="True" Background="Black">
-         <Grid x:Name="SourceVisual">
+         <Grid x:Name="SourceVisual" Background="Black">
           <MediaElement x:Name="Player" LoadedBehavior="Manual" UnloadedBehavior="Manual" ScrubbingEnabled="True"
            Stretch="Fill" MediaOpened="PlayerOpened" MediaEnded="PlayerEnded" MediaFailed="PlayerFailed"/>
           <Image x:Name="Still" Stretch="Fill" RenderOptions.BitmapScalingMode="HighQuality"/>
