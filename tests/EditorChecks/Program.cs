@@ -17,9 +17,10 @@ internal static class Program
         try
         {
             CheckGeometry();
+            CheckSizeOptions();
             var sample = CheckVideosAsync(folder.FullName).GetAwaiter().GetResult();
             CheckWindow(sample, args.Length == 1 ? args[0] : null);
-            Console.WriteLine("PASS  crop geometry, WebM input, decoded MP4 output, audio, file handling, WPF layout");
+            Console.WriteLine("PASS  crop geometry, WebM input, decoded MP4 output, size limits, audio, file handling, WPF layout");
             return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
@@ -38,6 +39,23 @@ internal static class Program
         Check(r.Adjust(Grip.Top, 0, 1, 100, 80, false) == r with { Top = 21 }, "single top edge");
         Check(r.Adjust(Grip.Top, 0, 1000, 100, 80, true).Height == 2, "prevent inversion");
         Check(r.Adjust(Grip.Move, -100, 100, 100, 80, false) == new PixelRect(0, 40, 70, 80), "move clamped");
+    }
+
+    private static void CheckSizeOptions()
+    {
+        var media = new MediaInfo("sample.mp4", 1920, 1080, 30, 60, true, false, 0, 1, 0);
+        var auto = new SizeOptions();
+        var standard = ExportFormat.Choose([new Clip(media)], auto);
+        Check(standard == new ExportFormat(1280, 720, 30, 30, 96, 2490), "10 MB at 30 seconds");
+        var vertical = ExportFormat.Choose([new Clip(media with { Width = 1080, Height = 1920, Duration = 60 })], auto);
+        Check(vertical is { Width: 540, Height: 960, Fps: 30, AudioKbps: 96 }, "portrait scaling");
+        var ntsc = ExportFormat.Choose([new Clip(media with { Fps = 60000d / 1001 })], auto);
+        Check(Math.Abs(ntsc.Fps - 30000d / 1001) < .00001, "even frame decimation");
+        var manual = ExportFormat.Choose([new Clip(media)], auto with { Fps = 0, ShortEdge = 0, AudioKbps = 0 });
+        Check(manual is { Width: 1920, Height: 1080, Fps: 60, AudioKbps: 0, LowQuality: true }, "fixed settings and warning");
+        var quiet = ExportFormat.Choose([new Clip(media with { HasAudio = false, Duration = 5 })], auto);
+        Check(quiet is { Width: 1920, Fps: 60, AudioKbps: 0 }, "preserve high fps and no audio");
+        Check(MediaTools.RetryFormat(standard, 10_000_000, 11_000_000).VideoKbps == 2207, "overshoot correction");
     }
 
     private static Task<byte[]> Ffmpeg(params string[] args) =>
@@ -143,7 +161,72 @@ internal static class Program
         Check(previous.SequenceEqual(retained), "existing file preserved");
         Check(!Directory.EnumerateFiles(dir, ".simplemp4-*").Any(), "partial file cleaned");
         await CheckWebMAsync(dir, second);
+        await CheckLimitedAsync(dir, second);
         return first;
+    }
+
+    private sealed class Stages : IProgress<ExportProgressInfo>
+    {
+        internal readonly HashSet<string> Seen = [];
+        public void Report(ExportProgressInfo value) => Seen.Add(value.Stage);
+    }
+
+    private static async Task CheckLimitedAsync(string dir, Clip silent)
+    {
+        string input = Path.Combine(dir, "動き 60fps.mp4"), output = Path.Combine(dir, "容量指定.mp4");
+        await Ffmpeg("-f", "lavfi", "-i", "testsrc2=s=640x360:r=60:d=3", "-f", "lavfi", "-i", "sine=d=3",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", input);
+        var clip = new Clip(await MediaTools.ProbeAsync(input, Token));
+        foreach (var options in new SizeOptions[] {
+            new(5_000_000), new(10_000_000, false), new(25_000_000),
+            new(250_000, true, 240, 30), new(250_000, false, 240, 30, 0),
+            new(150_000), new(150_000, false), new(120_000), new(120_000, false) })
+        {
+            var stages = new Stages();
+            await MediaTools.ExportAsync([clip], false, output, stages, Token, true, options);
+            var info = await MediaTools.ProbeAsync(output, Token);
+            Check(new FileInfo(output).Length <= options.MaxBytes, "file size cap");
+            Check(stages.Seen.Contains("映像を解析中") == options.TwoPass && stages.Seen.Contains("圧縮中"), "pass selection");
+            Check(info.HasAudio == (options.AudioKbps != 0) && Math.Abs(info.Duration - 3) < .01, "duration and audio selection");
+            if (options.MaxBytes < 1_000_000)
+            {
+                if (options.MaxBytes == 150_000)
+                    Check(info is { Width: 640, Height: 360, Fps: 15 }, "automatic frame decimation before 240p");
+                else
+                    Check(info is { Width: 426, Height: 240, Fps: 30 }, "manual and automatic scale and fps");
+                Check(new FileInfo(output).Length < new FileInfo(input).Length, "smaller than source");
+            }
+        }
+
+        clip.Crop = new(1, 1, 320, 360);
+        clip.SetBoundary(false, 1);
+        await MediaTools.ExportAsync([clip, silent, clip], true, output, null, Token, true, new(500_000, true, 240, 30));
+        var joined = await MediaTools.ProbeAsync(output, Token);
+        Check(joined is { Width: 240, Height: 270, Fps: 30 } && Math.Abs(joined.Duration - 2.5) < .01, "odd portrait crop and mixed fps");
+        var samples = await Ffmpeg("-i", output, "-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1");
+        Check(MeanVolume(samples, .9) > 500 && MeanVolume(samples, 1.1) < 30 && MeanVolume(samples, 1.55) > 500, "30 fps audio alignment");
+
+        var previous = await File.ReadAllBytesAsync(output);
+        var tiny = silent.Copy();
+        tiny.SetBoundary(false, .04);
+        foreach (bool twoPass in new[] { false, true })
+        {
+            var stages = new Stages();
+            try
+            {
+                await MediaTools.ExportAsync([tiny], false, output, stages, Token, true, new(1450, twoPass));
+                throw new Exception("impossible cap ignored");
+            }
+            catch (IOException ex) when (ex.Message.Contains("指定容量")) { }
+            Check(stages.Seen.Any(s => s.Contains("2/2")), "limited retries");
+            Check((await File.ReadAllBytesAsync(output)).SequenceEqual(previous), "oversize output preserves existing file");
+        }
+        using var stop = new CancellationTokenSource();
+        var job = MediaTools.ExportAsync([clip], false, output, null, stop.Token, true, new(500_000));
+        stop.Cancel();
+        try { await job; throw new Exception("analysis cancellation ignored"); } catch (OperationCanceledException) { }
+        Check((await File.ReadAllBytesAsync(output)).SequenceEqual(previous), "cancelled analysis preserves previous output");
+        Check(!Directory.EnumerateFiles(dir, ".simplemp4-*").Any(), "size export cleaned up");
     }
 
     private static async Task CheckWebMAsync(string dir, Clip silentMp4)
@@ -171,6 +254,8 @@ internal static class Program
         Color(pixels, 32, 32, 6, 16, 16, 255, 255, 0);
         var pcm = await Ffmpeg("-i", output, "-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "pipe:1");
         Check(MeanVolume(pcm, .25) > 500 && MeanVolume(pcm, .75) < 30, "WebM audio followed by silent MP4");
+        await MediaTools.ExportAsync(mixed, false, output, null, Token, true, new(100_000));
+        Check(new FileInfo(output).Length <= 100_000 && (await Pixels(output)).Length == pixels.Length, "limited WebM join");
     }
 
     private static double MeanVolume(byte[] pcm, double second)
@@ -194,6 +279,8 @@ internal static class Program
         window.UpdateLayout();
         Check(((TextBlock)window.FindName("CropLabel")).Text == "48 × 32 px", "selection details");
         Check(((Button)window.FindName("ExportButton")).IsEnabled, "export enabled");
+        Check(((Button)window.FindName("SizeButton")).IsEnabled, "size export enabled");
+        CheckSizeDialog(sample, screenshot);
         var preview = (CheckBox)window.FindName("ResultMode");
         preview.IsChecked = true; preview.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
         Check(((CropOverlay)window.FindName("Overlay")).Visibility == Visibility.Collapsed, "result preview");
@@ -212,5 +299,38 @@ internal static class Program
             using var output = File.Create(screenshot); png.Save(output);
         }
         app.Shutdown();
+    }
+
+    private static void CheckSizeDialog(Clip sample, string? screenshot)
+    {
+        var clip = new Clip(sample.Media with { Width = 1920, Height = 1080, Duration = 30, Fps = 60 });
+        var dialog = new SizeDialog([clip], new());
+        var box = (TextBox)dialog.FindName("SizeBox");
+        var save = (Button)dialog.FindName("AcceptButton");
+        Check(save.IsEnabled && ((TextBlock)dialog.FindName("Picture")).Text.Contains("1280 × 720"), "initial recommendation");
+        box.Text = "0.01";
+        Check(!save.IsEnabled, "too small budget");
+        box.Text = "-1";
+        Check(!save.IsEnabled, "invalid size");
+        box.Text = "9.5";
+        ((ComboBox)dialog.FindName("FrameRate")).SelectedIndex = 1;
+        Check(save.IsEnabled && dialog.Options is { MaxBytes: 9_500_000, Fps: 0 }, "manual fps and decimal MB");
+        ((ComboBox)dialog.FindName("FrameRate")).SelectedIndex = 0;
+        box.Text = "10";
+        ((Expander)dialog.FindName("Details")).IsExpanded = true;
+        var content = (FrameworkElement)dialog.Content;
+        content.Measure(new Size(432, double.PositiveInfinity));
+        content.Arrange(new Rect(content.DesiredSize));
+        content.UpdateLayout();
+        Check(content.DesiredSize.Width <= 432 && content.ActualHeight > 400, "settings fit");
+        if (screenshot != null)
+        {
+            var bmp = new RenderTargetBitmap(432, (int)Math.Ceiling(content.ActualHeight), 96, 96, PixelFormats.Pbgra32);
+            bmp.Render(content);
+            var png = new PngBitmapEncoder();
+            png.Frames.Add(BitmapFrame.Create(bmp));
+            using var output = File.Create(Path.ChangeExtension(screenshot, "settings.png"));
+            png.Save(output);
+        }
     }
 }

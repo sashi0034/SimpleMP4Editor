@@ -19,6 +19,7 @@ public partial class MainWindow : Window
     private readonly string tempDir = Path.Combine(Path.GetTempPath(), "SimpleMP4Editor", Guid.NewGuid().ToString("N"));
     private CancellationTokenSource? frameJob, magnifierJob, proxyJob, exportJob;
     private Task? exporting;
+    private SizeOptions sizeOptions = new();
     private Task? preparingProxy;
     private Clip? current;
     private double position, stillPosition;
@@ -121,7 +122,7 @@ public partial class MainWindow : Window
         bool any = current != null;
         int index = ClipList.SelectedIndex;
         AddButton.IsEnabled = !importing && exportJob == null;
-        ExportButton.IsEnabled = clips.Count > 0 && !importing && exportJob == null;
+        SizeButton.IsEnabled = ExportButton.IsEnabled = clips.Count > 0 && !importing && exportJob == null;
         UpButton.IsEnabled = index > 0;
         DownButton.IsEnabled = index >= 0 && index + 1 < clips.Count;
         CopyButton.IsEnabled = RemoveButton.IsEnabled = ResultMode.IsEnabled = Transport.IsEnabled = any;
@@ -427,6 +428,14 @@ public partial class MainWindow : Window
     private async void Save(object sender, RoutedEventArgs e)
     {
         if (exportJob != null || importing || clips.Count == 0) return;
+        SizeOptions? options = null;
+        if (sender == SizeButton)
+        {
+            Pause();
+            var settings = new SizeDialog(clips, sizeOptions) { Owner = this };
+            if (settings.ShowDialog() != true) return;
+            options = sizeOptions = settings.Options;
+        }
         string suggested = Output.DefaultPath(clips);
         var dialog = new SaveFileDialog { Filter = "MP4 動画|*.mp4", DefaultExt = ".mp4", AddExtension = true,
             FileName = Path.GetFileName(suggested), InitialDirectory = Path.GetDirectoryName(suggested),
@@ -442,17 +451,18 @@ public partial class MainWindow : Window
         Progress.Value = 0;
         Status.Text = "書き出し中…";
         UpdateDetails();
-        var progress = new Progress<double>(value =>
+        var progress = new Progress<ExportProgressInfo>(value =>
         {
             if (exportJob != job) return;
-            Progress.Value = value;
-            Status.Text = $"書き出し中  {value:P0}";
+            Progress.Value = value.Fraction;
+            Status.Text = $"{value.Stage}  {value.Fraction:P0}";
         });
         try
         {
-            exporting = MediaTools.ExportAsync(clips.Select(c => c.Copy()).ToArray(), FitMode.SelectedIndex == 1, path, progress, job.Token, overwrite);
+            exporting = MediaTools.ExportAsync(clips.Select(c => c.Copy()).ToArray(), FitMode.SelectedIndex == 1, path, progress, job.Token, overwrite, options);
             await exporting;
-            Status.Text = $"保存しました  {path}";
+            Status.Text = options == null ? $"保存しました  {path}" :
+                $"保存しました  {new FileInfo(path).Length / 1_000_000m:0.######} MB  ·  {path}";
         }
         catch (OperationCanceledException) { Status.Text = "書き出しをキャンセルしました"; }
         catch (Exception ex) { Status.Text = "書き出しに失敗しました"; if (!closing) ShowError(Status.Text, ex.Message); }

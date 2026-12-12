@@ -9,6 +9,7 @@
    <DockPanel>
     <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
      <Button x:Name="AddButton" Content="＋ 動画を追加" Click="OpenFiles" ToolTip="Ctrl+O" Margin="0,0,8,0"/>
+     <Button x:Name="SizeButton" Content="容量指定…" Click="Save" IsEnabled="False" Margin="0,0,8,0" ToolTip="指定したファイルサイズ以内で MP4 を書き出す"/>
      <Button x:Name="ExportButton" Content="書き出す…" Click="Save" Background="#84E2CF" BorderBrush="#84E2CF" FontWeight="SemiBold" Padding="20,6" IsEnabled="False"/>
     </StackPanel>
     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
